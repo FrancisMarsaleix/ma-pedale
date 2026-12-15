@@ -1,0 +1,344 @@
+diff --git a/MusicScoreManager.csproj b/MusicScoreManager.csproj
+index cb34e00..a4ed365 100644
+--- a/MusicScoreManager.csproj
++++ b/MusicScoreManager.csproj
+@@ -100,6 +100,8 @@
+ 		<PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.10" />
+ 		<PackageReference Include="SQLitePCLRaw.provider.dynamic_cdecl" Version="2.1.10" />
+ 		<PackageReference Include="CommunityToolkit.Maui.MediaElement" Version="9.0.0" />
++		<!-- Capture micro de l'accordeur sous Windows -->
++		<PackageReference Include="NAudio.WinMM" Version="2.2.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'" />
+ 	</ItemGroup>
+ 
+ 	<ItemGroup>
+diff --git a/Platforms/Windows/App.xaml.cs b/Platforms/Windows/App.xaml.cs
+index f20d7e0..02a6530 100644
+--- a/Platforms/Windows/App.xaml.cs
++++ b/Platforms/Windows/App.xaml.cs
+@@ -20,5 +20,15 @@ public partial class App : MauiWinUIApplication
+ 	}
+ 
+ 	protected override MauiApp CreateMauiApp() => MauiProgram.CreateMauiApp();
++
++	protected override void OnLaunched(LaunchActivatedEventArgs args)
++	{
++		base.OnLaunched(args);
++		if (Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault()?.Handler?.PlatformView
++			is Microsoft.UI.Xaml.Window window)
++		{
++			PedalKeyboardHook.Install(window);
++		}
++	}
+ }
+ 
+diff --git a/Platforms/Windows/PedalKeyboardHook.cs b/Platforms/Windows/PedalKeyboardHook.cs
+new file mode 100644
+index 0000000..1d5b776
+--- /dev/null
++++ b/Platforms/Windows/PedalKeyboardHook.cs
+@@ -0,0 +1,99 @@
++using System.Collections.Generic;
++using System.Runtime.InteropServices;
++using Microsoft.UI.Xaml;
++using Microsoft.UI.Xaml.Controls;
++using Microsoft.UI.Xaml.Input;
++using MusicScoreManager.Services;
++
++namespace MusicScoreManager.WinUI;
++
++/// <summary>
++/// Pédales Bluetooth/USB en mode clavier sous Windows.
++/// Un hook clavier est nécessaire : quand la WebView2 (partition PDF) a le focus,
++/// les événements KeyDown XAML ne sont pas reçus par l'application.
++/// </summary>
++internal static class PedalKeyboardHook
++{
++    private const int WH_KEYBOARD_LL = 13;
++    private const int WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105;
++
++    // Touche Windows -> (code et nom utilisés par les profils de pédale, hérités d'Android)
++    private static readonly Dictionary<uint, (int Code, string Name)> Keys = new()
++    {
++        [0x21] = (92, "PageUp"),     [0x22] = (93, "PageDown"),
++        [0x25] = (21, "ArrowLeft"),  [0x26] = (19, "ArrowUp"),
++        [0x27] = (22, "ArrowRight"), [0x28] = (20, "ArrowDown"),
++        [0x20] = (62, "Space"),      [0x0D] = (66, "Return"),
++        [0x72] = (133, "F3"), [0x73] = (134, "F4"), [0x74] = (135, "F5"),
++        [0x75] = (136, "F6"), [0x76] = (137, "F7"), [0x77] = (138, "F8"),
++    };
++
++    private static readonly HashSet<uint> Pressed = new();
++    private static HookProc? _proc; // conservé pour éviter le ramasse-miettes
++    private static IntPtr _hook;
++    private static Microsoft.UI.Xaml.Window? _window;
++
++    public static void Install(Microsoft.UI.Xaml.Window window)
++    {
++        _window = window;
++        if (_hook != IntPtr.Zero) return;
++        _proc = Callback;
++        _hook = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
++        window.Closed += (_, _) =>
++        {
++            if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
++            _hook = IntPtr.Zero;
++        };
++    }
++
++    private static IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
++    {
++        if (nCode >= 0)
++        {
++            uint vk = (uint)Marshal.ReadInt32(lParam);
++            int msg = (int)wParam;
++            if (Keys.TryGetValue(vk, out var key))
++            {
++                var service = PedalMidiService.Instance;
++                var queue = _window?.DispatcherQueue;
++
++                if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && queue != null && ShouldCapture(service))
++                {
++                    if (Pressed.Add(vk)) // ignore la répétition automatique
++                        queue.TryEnqueue(() => service.ProcessKeyDown(key.Code, key.Name));
++                    return 1;
++                }
++                // Le relâchement suit toujours l'appui capturé, même si la fenêtre a changé entre-temps
++                if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) && Pressed.Remove(vk))
++                {
++                    queue?.TryEnqueue(() => service.ProcessKeyUp(key.Code, key.Name));
++                    return 1;
++                }
++            }
++        }
++        return CallNextHookEx(_hook, nCode, wParam, lParam);
++    }
++
++    private static bool ShouldCapture(PedalMidiService service)
++    {
++        // Seulement si l'application est au premier plan et qu'un écran attend la pédale
++        if (!service.IsEnabled || !service.HasListeners) return false;
++        GetWindowThreadProcessId(GetForegroundWindow(), out uint pid);
++        if (pid != (uint)Environment.ProcessId) return false;
++
++        // Ne pas voler les touches pendant une saisie de texte
++        var root = _window?.Content?.XamlRoot;
++        var focused = root == null ? null : FocusManager.GetFocusedElement(root);
++        return focused is not (TextBox or PasswordBox or RichEditBox);
++    }
++
++    private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
++
++    [DllImport("user32.dll", SetLastError = true)]
++    private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
++    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
++    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
++    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
++    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? name);
++}
+diff --git a/Services/PedalMidiService.cs b/Services/PedalMidiService.cs
+index 1c1f1b7..7592c27 100644
+--- a/Services/PedalMidiService.cs
++++ b/Services/PedalMidiService.cs
+@@ -26,6 +26,9 @@ namespace MusicScoreManager.Services
+ 
+         public event Action<PedalAction>? ActionTriggered;
+         public event Action<PedalRawEvent>? RawEventReceived;
++
++        /// <summary>Vrai si un écran (visionneuse ou réglages) attend des événements de pédale.</summary>
++        public bool HasListeners => ActionTriggered != null || RawEventReceived != null;
+         public event Action? ActiveProfileChanged;
+ 
+         public bool IsEnabled
+diff --git a/Services/TunerService.cs b/Services/TunerService.cs
+index 48b760c..71de48b 100644
+--- a/Services/TunerService.cs
++++ b/Services/TunerService.cs
+@@ -8,6 +8,9 @@ using System.Threading.Tasks;
+ #if ANDROID
+ using Android.Media;
+ #endif
++#if WINDOWS
++using NAudio.Wave;
++#endif
+ 
+ namespace MusicScoreManager.Services
+ {
+@@ -413,6 +416,11 @@ namespace MusicScoreManager.Services
+                 }
+             }
+ 
++#if WINDOWS
++            // Aucun micro détecté : on le signale plutôt que d'écouter dans le vide
++            if (WaveInEvent.DeviceCount == 0) return false;
++#endif
++
+             _listeningCts = new CancellationTokenSource();
+             IsListening = true;
+ 
+@@ -527,6 +535,78 @@ namespace MusicScoreManager.Services
+                 }
+                 catch { }
+             }
++#elif WINDOWS
++            WaveInEvent? waveIn = null;
++            try
++            {
++                short[] slidingBuffer = new short[BufferSize];
++                short[] snapshot = new short[BufferSize];
++                int filledSamples = 0;
++                bool newData = false;
++                var gate = new object();
++
++                // -1 = micro par défaut de Windows
++                waveIn = new WaveInEvent
++                {
++                    DeviceNumber = -1,
++                    WaveFormat = new WaveFormat(SampleRate, 16, 1),
++                    BufferMilliseconds = 25,
++                    NumberOfBuffers = 4
++                };
++
++                // Le thread de capture ne fait que copier les échantillons ; l'analyse se fait dans la boucle ci-dessous
++                waveIn.DataAvailable += (s, e) =>
++                {
++                    int read = e.BytesRecorded / 2;
++                    if (read <= 0) return;
++                    var chunk = new short[read];
++                    Buffer.BlockCopy(e.Buffer, 0, chunk, 0, read * 2);
++
++                    lock (gate)
++                    {
++                        if (read >= BufferSize)
++                        {
++                            Array.Copy(chunk, read - BufferSize, slidingBuffer, 0, BufferSize);
++                            filledSamples = BufferSize;
++                        }
++                        else
++                        {
++                            Array.Copy(slidingBuffer, read, slidingBuffer, 0, BufferSize - read);
++                            Array.Copy(chunk, 0, slidingBuffer, BufferSize - read, read);
++                            filledSamples = Math.Min(BufferSize, filledSamples + read);
++                        }
++                        newData = true;
++                    }
++                };
++
++                waveIn.StartRecording();
++
++                while (!token.IsCancellationRequested && IsListening)
++                {
++                    bool ready = false;
++                    lock (gate)
++                    {
++                        if (newData && filledSamples >= BufferSize)
++                        {
++                            Array.Copy(slidingBuffer, snapshot, BufferSize);
++                            newData = false;
++                            ready = true;
++                        }
++                    }
++
++                    if (ready) AnalyzePcmBuffer(snapshot, BufferSize, SampleRate);
++                    else Thread.Sleep(10);
++                }
++            }
++            catch (Exception ex)
++            {
++                System.Diagnostics.Debug.WriteLine($"[TunerService] Windows capture error: {ex.Message}");
++            }
++            finally
++            {
++                try { waveIn?.StopRecording(); } catch { }
++                try { waveIn?.Dispose(); } catch { }
++            }
+ #else
+             // Fallback non-Android (simulation douce ou attente)
+             while (!token.IsCancellationRequested && IsListening)
+diff --git a/SettingsPage.xaml.cs b/SettingsPage.xaml.cs
+index 2a2dc92..fc7d8d8 100644
+--- a/SettingsPage.xaml.cs
++++ b/SettingsPage.xaml.cs
+@@ -8,11 +8,6 @@ public partial class SettingsPage : ContentPage
+     {
+         InitializeComponent();
+         VersionLabel.Text = $"v{AppInfo.VersionString}";
+-#if WINDOWS
+-        if (SettingsPedalsRow != null) SettingsPedalsRow.Opacity = 0.45;
+-        if (SettingsPedalsAndroidBadge != null) SettingsPedalsAndroidBadge.IsVisible = true;
+-        if (SettingsPedalsArrowLabel != null) SettingsPedalsArrowLabel.IsVisible = false;
+-#endif
+     }
+ 
+     protected override void OnAppearing()
+@@ -60,13 +55,9 @@ public partial class SettingsPage : ContentPage
+ 
+     private async void OnSettingsPedalsTapped(object sender, TappedEventArgs e)
+     {
+-#if WINDOWS
+-        return;
+-#else
+         if (_isNavigating) return;
+         _isNavigating = true;
+         await Navigation.PushAsync(new SettingsPedalsPage());
+-#endif
+     }
+ 
+     private async void OnSettingsAppTapped(object sender, TappedEventArgs e)
+diff --git a/ViewerPage.Tuner.cs b/ViewerPage.Tuner.cs
+index c3b7707..5a3e998 100644
+--- a/ViewerPage.Tuner.cs
++++ b/ViewerPage.Tuner.cs
+@@ -73,15 +73,6 @@ public partial class ViewerPage
+             PopulateTunerNotePicker(_currentTunerInstrument);
+         }
+ 
+-#if WINDOWS
+-        if (TunerMicButton != null)
+-        {
+-            var loc = LocalizationService.Instance;
+-            TunerMicButton.IsEnabled = false;
+-            TunerMicButton.Opacity = 0.45;
+-            TunerMicButton.Text = loc.GetString("Viewer_Tuner_Mic_Windows_Unavailable", "🎙️ Micro accordeur (Android uniquement)");
+-        }
+-#endif
+     }
+ 
+ 
+@@ -367,9 +358,6 @@ public partial class ViewerPage
+ 
+     private async void OnTunerMicClicked(object sender, EventArgs e)
+     {
+-#if WINDOWS
+-        return;
+-#else
+         if (TunerService.Instance.IsListening)
+         {
+             StopTunerListening();
+@@ -378,7 +366,6 @@ public partial class ViewerPage
+         {
+             await StartTunerListeningAsync();
+         }
+-#endif
+     }
+ 
+     private async Task StartTunerListeningAsync()
+@@ -398,8 +385,16 @@ public partial class ViewerPage
+                 return;
+             }
+ 
+-            await TunerService.Instance.StartListeningAsync();
+-            UpdateTunerMicButtonUI(true);
++            bool started = await TunerService.Instance.StartListeningAsync();
++            UpdateTunerMicButtonUI(started);
++            if (!started)
++            {
++                var loc = LocalizationService.Instance;
++                await DisplayAlertAsync(
++                    loc.GetString("Viewer_Tuner_Mic_Permission_Title"),
++                    loc.GetString("Viewer_Tuner_Mic_Not_Found", "Aucun micro n'a été trouvé. Vérifiez qu'un micro est branché et que l'accès au micro est autorisé aux applications de bureau (Paramètres Windows > Confidentialité et sécurité > Microphone)."),
++                    "OK");
++            }
+         }
+         catch (Exception ex)
+         {
