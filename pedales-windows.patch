@@ -136,6 +136,39 @@ index 0000000..1d5b776
 +    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 +    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? name);
 +}
+diff --git a/Services/DiagLog.cs b/Services/DiagLog.cs
+new file mode 100644
+index 0000000..d5f9823
+--- /dev/null
++++ b/Services/DiagLog.cs
+@@ -0,0 +1,27 @@
++using System.Text;
++
++namespace MusicScoreManager.Services;
++
++/// <summary>Journal de diagnostic audio : Documents\MusicScoreManager-diagnostic.txt</summary>
++public static class DiagLog
++{
++    private static readonly object Gate = new();
++
++    public static string FilePath => Path.Combine(
++        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
++        "MusicScoreManager-diagnostic.txt");
++
++    public static void Write(string where, Exception ex) => Write($"{where} : {ex.GetType().Name} - {ex.Message}\n{ex.StackTrace}");
++
++    public static void Write(string message)
++    {
++        try
++        {
++            lock (Gate)
++            {
++                File.AppendAllText(FilePath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}\n", Encoding.UTF8);
++            }
++        }
++        catch { }
++    }
++}
 diff --git a/Services/PedalMidiService.cs b/Services/PedalMidiService.cs
 index 1c1f1b7..7592c27 100644
 --- a/Services/PedalMidiService.cs
@@ -151,7 +184,7 @@ index 1c1f1b7..7592c27 100644
  
          public bool IsEnabled
 diff --git a/Services/TunerService.cs b/Services/TunerService.cs
-index 48b760c..71de48b 100644
+index 48b760c..2f4d3e9 100644
 --- a/Services/TunerService.cs
 +++ b/Services/TunerService.cs
 @@ -8,6 +8,9 @@ using System.Threading.Tasks;
@@ -164,19 +197,28 @@ index 48b760c..71de48b 100644
  
  namespace MusicScoreManager.Services
  {
-@@ -413,6 +416,11 @@ namespace MusicScoreManager.Services
-                 }
-             }
+@@ -403,6 +406,12 @@ namespace MusicScoreManager.Services
+         {
+             if (IsListening) return true;
  
 +#if WINDOWS
-+            // Aucun micro détecté : on le signale plutôt que d'écouter dans le vide
-+            if (WaveInEvent.DeviceCount == 0) return false;
++            // Windows : l'accès au micro est géré par les réglages Windows, pas par l'application
++            int deviceCount = WaveInEvent.DeviceCount;
++            DiagLog.Write($"Accordeur : {deviceCount} micro(s) détecté(s)");
++            if (deviceCount == 0) return false;
++#else
+             var status = await Permissions.CheckStatusAsync<Permissions.Microphone>();
+             if (status != PermissionStatus.Granted)
+             {
+@@ -412,6 +421,7 @@ namespace MusicScoreManager.Services
+                     return false;
+                 }
+             }
 +#endif
-+
+ 
              _listeningCts = new CancellationTokenSource();
              IsListening = true;
- 
-@@ -527,6 +535,78 @@ namespace MusicScoreManager.Services
+@@ -527,6 +537,79 @@ namespace MusicScoreManager.Services
                  }
                  catch { }
              }
@@ -246,6 +288,7 @@ index 48b760c..71de48b 100644
 +            catch (Exception ex)
 +            {
 +                System.Diagnostics.Debug.WriteLine($"[TunerService] Windows capture error: {ex.Message}");
++                DiagLog.Write("Accordeur - capture", ex);
 +            }
 +            finally
 +            {
@@ -255,6 +298,53 @@ index 48b760c..71de48b 100644
  #else
              // Fallback non-Android (simulation douce ou attente)
              while (!token.IsCancellationRequested && IsListening)
+diff --git a/Services/WindowsClickPlayer.cs b/Services/WindowsClickPlayer.cs
+new file mode 100644
+index 0000000..22f6e26
+--- /dev/null
++++ b/Services/WindowsClickPlayer.cs
+@@ -0,0 +1,41 @@
++#if WINDOWS
++using NAudio.Wave;
++
++namespace MusicScoreManager.Services;
++
++/// <summary>
++/// Lecture d'un court son (clic de métronome, bip de pré-compte) sous Windows via NAudio.
++/// Le fichier WAV est chargé en mémoire ; chaque clic est joué indépendamment, sans dépendre
++/// d'un flux fichier laissé ouvert ni des composants multimédias de Windows.
++/// </summary>
++public sealed class WindowsClickPlayer
++{
++    private readonly byte[] _wav;
++
++    public WindowsClickPlayer(string wavPath)
++    {
++        _wav = File.ReadAllBytes(wavPath);
++    }
++
++    public void Play(float volume)
++    {
++        try
++        {
++            var reader = new WaveFileReader(new MemoryStream(_wav));
++            var output = new WaveOutEvent { DesiredLatency = 50, NumberOfBuffers = 2 };
++            output.PlaybackStopped += (_, _) =>
++            {
++                try { output.Dispose(); } catch { }
++                try { reader.Dispose(); } catch { }
++            };
++            output.Init(reader);
++            output.Volume = Math.Clamp(volume, 0f, 1f);
++            output.Play();
++        }
++        catch (Exception ex)
++        {
++            DiagLog.Write("Métronome - lecture", ex);
++        }
++    }
++}
++#endif
 diff --git a/SettingsPage.xaml.cs b/SettingsPage.xaml.cs
 index 2a2dc92..fc7d8d8 100644
 --- a/SettingsPage.xaml.cs
@@ -285,8 +375,78 @@ index 2a2dc92..fc7d8d8 100644
      }
  
      private async void OnSettingsAppTapped(object sender, TappedEventArgs e)
+diff --git a/ViewerPage.Metronome.cs b/ViewerPage.Metronome.cs
+index 17c7e20..5458b8e 100644
+--- a/ViewerPage.Metronome.cs
++++ b/ViewerPage.Metronome.cs
+@@ -13,6 +13,10 @@ public partial class ViewerPage
+     private readonly object _metronomeLock = new();
+     private CancellationTokenSource? _metronomeCts = null;
+     private static bool _isMetronomeAssetsPrepared = false;
++#if WINDOWS
++    private WindowsClickPlayer? _metronomeWinPlayer;
++    private WindowsClickPlayer? _preCountWinPlayer;
++#endif
+ 
+     private async void InitializeMetronome()
+     {
+@@ -59,6 +63,9 @@ public partial class ViewerPage
+                     _preCountSoundId = _soundPool.Load(preCountPath, 1);
+                 }
+             }
++#elif WINDOWS
++            _metronomeWinPlayer = new WindowsClickPlayer(clickPath);
++            _preCountWinPlayer = new WindowsClickPlayer(preCountPath);
+ #else
+             using var stream = File.OpenRead(clickPath);
+             _metronomeAudioPlayer = AudioManager.Current.CreatePlayer(stream);
+@@ -70,6 +77,7 @@ public partial class ViewerPage
+         catch (Exception ex)
+         {
+             System.Diagnostics.Debug.WriteLine($"[Viewer] Erreur initialisation audio métronome: {ex.Message}");
++            DiagLog.Write("Métronome - initialisation", ex);
+         }
+ 
+         if (_score.ShowMetronome || _score.HasMetronomeSound) StartMetronome();
+@@ -183,6 +191,9 @@ public partial class ViewerPage
+                     _soundPool.Play(soundId, vol, vol, 1, 0, 1.0f);
+                 }
+             }
++#elif WINDOWS
++            float winVol = (float)Math.Clamp(_score.MetronomeVolume, 0.05, 1.0);
++            (isPreCount ? _preCountWinPlayer : _metronomeWinPlayer)?.Play(winVol);
+ #else
+             try
+             {
+@@ -200,7 +211,7 @@ public partial class ViewerPage
+                     _metronomeAudioPlayer.Play();
+                 }
+             }
+-            catch { }
++            catch (Exception ex) { DiagLog.Write("Métronome - clic", ex); }
+ #endif
+         }
+ 
+@@ -497,6 +508,8 @@ public partial class ViewerPage
+             {
+                 _soundPool.Play(_metronomeSoundId, vol, vol, 1, 0, 1.0f);
+             }
++#elif WINDOWS
++            _metronomeWinPlayer?.Play(vol);
+ #else
+             if (_metronomeAudioPlayer != null)
+             {
+@@ -506,7 +519,7 @@ public partial class ViewerPage
+             }
+ #endif
+         }
+-        catch { }
++        catch (Exception ex) { DiagLog.Write("Métronome - test", ex); }
+     }
+ 
+ }
 diff --git a/ViewerPage.Tuner.cs b/ViewerPage.Tuner.cs
-index c3b7707..5a3e998 100644
+index c3b7707..7a9dd14 100644
 --- a/ViewerPage.Tuner.cs
 +++ b/ViewerPage.Tuner.cs
 @@ -73,15 +73,6 @@ public partial class ViewerPage
@@ -315,7 +475,7 @@ index c3b7707..5a3e998 100644
          if (TunerService.Instance.IsListening)
          {
              StopTunerListening();
-@@ -378,7 +366,6 @@ public partial class ViewerPage
+@@ -378,13 +366,13 @@ public partial class ViewerPage
          {
              await StartTunerListeningAsync();
          }
@@ -323,9 +483,18 @@ index c3b7707..5a3e998 100644
      }
  
      private async Task StartTunerListeningAsync()
-@@ -398,8 +385,16 @@ public partial class ViewerPage
+     {
+         try
+         {
++#if !WINDOWS
+             var status = await Permissions.CheckStatusAsync<Permissions.Microphone>();
+             if (status != PermissionStatus.Granted)
+             {
+@@ -397,13 +385,25 @@ public partial class ViewerPage
+                 await DisplayAlertAsync(loc.GetString("Viewer_Tuner_Mic_Permission_Title"), loc.GetString("Viewer_Tuner_Mic_Permission_Msg"), "OK");
                  return;
              }
++#endif
  
 -            await TunerService.Instance.StartListeningAsync();
 -            UpdateTunerMicButtonUI(true);
@@ -342,3 +511,9 @@ index c3b7707..5a3e998 100644
          }
          catch (Exception ex)
          {
+             Debug.WriteLine($"[Tuner] StartListeningAsync error: {ex.Message}");
++            DiagLog.Write("Accordeur - démarrage", ex);
++            UpdateTunerMicButtonUI(false);
++            await DisplayAlertAsync("Accordeur", $"Erreur : {ex.GetType().Name} - {ex.Message}\n\nDétails : {DiagLog.FilePath}", "OK");
+         }
+     }
