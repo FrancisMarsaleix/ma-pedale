@@ -1,0 +1,23 @@
+name: Compiler pour Windows
+on: workflow_dispatch
+jobs:
+  compiler:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recuperer le code et appliquer la modification
+        run: |
+          git config --global core.autocrlf false
+          git clone https://github.com/Audiothor/MusicScoreManager.git source
+          git -C source checkout 51dc8e935618d08ebd4034d00145c945fed8b35b
+          git -C source apply --ignore-whitespace ../pedales-windows.patch
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet workload install maui-windows
+      - name: Compiler
+        run: dotnet publish source/MusicScoreManager.csproj -c Release -f net10.0-windows10.0.19041.0 -r win-x64 --self-contained true -p:TargetFrameworks=net10.0-windows10.0.19041.0 -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -o application
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MusicScoreManager-pedale
+          path: application
