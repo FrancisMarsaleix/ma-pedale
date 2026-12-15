@@ -517,3 +517,4 @@ index c3b7707..7a9dd14 100644
 +            await DisplayAlertAsync("Accordeur", $"Erreur : {ex.GetType().Name} - {ex.Message}\n\nDétails : {DiagLog.FilePath}", "OK");
          }
      }
+ 
