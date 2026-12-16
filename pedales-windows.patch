@@ -1,8 +1,8 @@
 diff --git a/App.xaml.cs b/App.xaml.cs
-index ca85615..4d26f41 100644
+index ca85615..dd20e55 100644
 --- a/App.xaml.cs
 +++ b/App.xaml.cs
-@@ -11,7 +11,16 @@ public partial class App : Application
+@@ -11,7 +11,17 @@ public partial class App : Application
  
  	protected override Window CreateWindow(IActivationState? activationState)
  	{
@@ -13,7 +13,8 @@ index ca85615..4d26f41 100644
 +		{
 +			try { Services.TunerService.Instance.StopListening(); } catch { }
 +			Services.DiagLog.Write("Fermeture de la fenêtre : arrêt du processus");
-+			Environment.Exit(0);
++			// shortcut: arrêt brutal sans nettoyage (Environment.Exit se bloquait avec une partition ouverte), à remplacer par une libération propre des ressources si une perte de données apparaît
++			System.Diagnostics.Process.GetCurrentProcess().Kill();
 +		};
 +#endif
 +		return window;
