@@ -1,3 +1,25 @@
+diff --git a/App.xaml.cs b/App.xaml.cs
+index ca85615..4d26f41 100644
+--- a/App.xaml.cs
++++ b/App.xaml.cs
+@@ -11,7 +11,16 @@ public partial class App : Application
+ 
+ 	protected override Window CreateWindow(IActivationState? activationState)
+ 	{
+-		return new Window(new AppShell());
++		var window = new Window(new AppShell());
++#if WINDOWS
++		window.Destroying += (_, _) =>
++		{
++			try { Services.TunerService.Instance.StopListening(); } catch { }
++			Services.DiagLog.Write("Fermeture de la fenêtre : arrêt du processus");
++			Environment.Exit(0);
++		};
++#endif
++		return window;
+ 	}
+ 
+     protected override async void OnStart()
 diff --git a/MusicScoreManager.csproj b/MusicScoreManager.csproj
 index cb34e00..a4ed365 100644
 --- a/MusicScoreManager.csproj
@@ -136,6 +158,53 @@ index 0000000..1d5b776
 +    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 +    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? name);
 +}
+diff --git a/Services/DatabaseService.cs b/Services/DatabaseService.cs
+index ad299a3..3108d37 100644
+--- a/Services/DatabaseService.cs
++++ b/Services/DatabaseService.cs
+@@ -179,6 +179,32 @@ namespace MusicScoreManager.Services
+             return (count, totalBytes);
+         }
+  
++#if WINDOWS
++        private static int _libraryDiagCount = 0;
++
++        private void LogLibraryDiagnostic(List<Score> scores, string scoresRoot)
++        {
++            try
++            {
++                if (_libraryDiagCount++ >= 6) return;
++                var missing = scores.Where(s => s.IsFileMissing).ToList();
++                var db = new FileInfo(_databasePath);
++                int filesInRoot = Directory.Exists(scoresRoot)
++                    ? Directory.EnumerateFiles(scoresRoot, "*", SearchOption.AllDirectories).Count() : -1;
++                Services.DiagLog.Write(
++                    $"Bibliothèque : {scores.Count} partition(s), {missing.Count} introuvable(s)\n" +
++                    $"  base de données : {_databasePath} (existe={db.Exists}, {(db.Exists ? db.Length : 0)} octets, modifiée {(db.Exists ? db.LastWriteTime.ToString("g") : "-")})\n" +
++                    $"  dossier des partitions : {scoresRoot} (existe={Directory.Exists(scoresRoot)}, {filesInRoot} fichier(s))");
++                foreach (var s in missing.Take(5))
++                {
++                    var abs = _settingsService.GetAbsolutePath(s.FilePath);
++                    Services.DiagLog.Write($"  introuvable : stocké='{s.FilePath}' résolu='{abs}' existe={File.Exists(abs)}");
++                }
++            }
++            catch (Exception ex) { Services.DiagLog.Write("Bibliothèque - relevé", ex); }
++        }
++#endif
++
+         private async Task LoadDetailsForScoresAsync(List<Score> scores)
+         {
+             if (scores == null || scores.Count == 0 || _database == null) return;
+@@ -267,6 +293,9 @@ namespace MusicScoreManager.Services
+                         : !File.Exists(sPath);
+                 }
+             }
++#if WINDOWS
++            LogLibraryDiagnostic(scores, scoresRoot);
++#endif
+         }
+ 
+         public async Task<Score?> GetScoreAsync(int id)
 diff --git a/Services/DiagLog.cs b/Services/DiagLog.cs
 new file mode 100644
 index 0000000..d5f9823
