@@ -252,6 +252,21 @@ index 1c1f1b7..7592c27 100644
          public event Action? ActiveProfileChanged;
  
          public bool IsEnabled
+diff --git a/Services/SettingsService.cs b/Services/SettingsService.cs
+index a21b03e..4a504e5 100644
+--- a/Services/SettingsService.cs
++++ b/Services/SettingsService.cs
+@@ -193,7 +193,9 @@ namespace MusicScoreManager.Services
+             }
+             
+             var root = isAudio ? AudioRootDirectory : ScoresRootDirectory;
+-            return Path.Combine(root, storedPath);
++            // Les chemins relatifs sont parfois enregistrés avec des "/" : sous Windows, on les ramène
++            // au séparateur du système, sinon la comparaison avec la liste des fichiers du disque échoue.
++            return Path.Combine(root, storedPath.Replace('/', Path.DirectorySeparatorChar));
+         }
+ 
+         public string GetRelativePath(string fullPath, bool isAudio = false)
 diff --git a/Services/TunerService.cs b/Services/TunerService.cs
 index 48b760c..2f4d3e9 100644
 --- a/Services/TunerService.cs
